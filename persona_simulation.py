@@ -1,4 +1,5 @@
 import argparse
+import concurrent.futures
 import http.client
 import json
 import os
@@ -10,6 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List
 from urllib import error, request
+
+try:
+    import certifi
+except ImportError:
+    certifi = None
 
 from evaluation_rubric import summarize_records
 from persona_library import PersonaLibrary
@@ -246,6 +252,12 @@ def _map_messages_to_gemini(messages: List[Dict[str, str]]) -> Dict[str, object]
     return payload
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    if certifi is not None:
+        return ssl.create_default_context(cafile=certifi.where())
+    return ssl.create_default_context()
+
+
 def call_gemini_api(
     api_base_url: str,
     api_key: str,
@@ -259,6 +271,7 @@ def call_gemini_api(
     safe_url = url.split("?key=", 1)[0]
     payload = _map_messages_to_gemini(messages)
     data = json.dumps(payload).encode("utf-8")
+    ssl_context = _build_ssl_context()
 
     attempts = max_retries + 1
     last_error: Exception | None = None
@@ -269,7 +282,7 @@ def call_gemini_api(
         req.add_header("Connection", "close")
 
         try:
-            with request.urlopen(req, timeout=timeout_seconds) as resp:
+            with request.urlopen(req, timeout=timeout_seconds, context=ssl_context) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 if "error" in body:
                     msg = str(body.get("error", {}).get("message", ""))
@@ -520,9 +533,68 @@ def parse_args() -> argparse.Namespace:
         help="Stop the run on first failed dialogue.",
     )
     parser.add_argument("--sleep-ms", type=int, default=100)
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=int(os.getenv("PATIENT_SIM_MAX_WORKERS", "4")),
+        help="Maximum concurrent dialogues to generate. Set 1 for sequential mode.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output-dir", default="outputs/objective1")
     return parser.parse_args()
+
+
+def _run_dialogue_with_retries(
+    api_base_url: str,
+    api_key: str,
+    patient_model: str,
+    doctor_model: str,
+    persona_name: str,
+    case: SeedCase,
+    rounds: int,
+    patient_temperature: float,
+    doctor_temperature: float,
+    timeout_seconds: int,
+    max_retries: int,
+    retry_backoff_seconds: float,
+    sleep_ms: int,
+    dialogue_max_retries: int,
+) -> Dict[str, object]:
+    dialogue_attempts = max(1, dialogue_max_retries + 1)
+    last_exc: Exception | None = None
+
+    for attempt_idx in range(dialogue_attempts):
+        try:
+            record = simulate_one_dialogue(
+                api_base_url=api_base_url,
+                api_key=api_key,
+                patient_model=patient_model,
+                doctor_model=doctor_model,
+                persona_name=persona_name,
+                case=case,
+                rounds=rounds,
+                patient_temperature=patient_temperature,
+                doctor_temperature=doctor_temperature,
+                timeout_seconds=timeout_seconds,
+                max_retries=max_retries,
+                retry_backoff_seconds=retry_backoff_seconds,
+                sleep_ms=sleep_ms,
+            )
+            return {"ok": True, "record": record}
+        except Exception as exc:
+            last_exc = exc
+            if attempt_idx < dialogue_attempts - 1:
+                print(
+                    f"[retry-dialogue] persona={persona_name} case={case.case_id} "
+                    f"attempt={attempt_idx + 1}/{dialogue_attempts} reason={exc}"
+                )
+                time.sleep(min(8.0, retry_backoff_seconds * (2 ** attempt_idx)))
+
+    error_message = str(last_exc) if last_exc is not None else "Unknown dialogue generation error"
+    return {
+        "ok": False,
+        "failure": {"persona": persona_name, "case_id": case.case_id, "error": error_message},
+    }
 
 
 def main() -> None:
@@ -540,6 +612,8 @@ def main() -> None:
         )
     if not selected_personas:
         raise SystemExit("No personas selected. Use --personas with at least one persona name.")
+    if args.max_workers <= 0:
+        raise SystemExit("--max-workers must be a positive integer.")
 
     seed_json_path = Path(args.seed_json)
     out_dir = Path(args.output_dir)
@@ -558,48 +632,76 @@ def main() -> None:
     records: List[Dict] = []
     failures: List[Dict] = []
 
-    for persona_name in selected_personas:
-        for case in cases:
-            dialogue_attempts = max(1, args.dialogue_max_retries + 1)
-            last_exc: Exception | None = None
-            for attempt_idx in range(dialogue_attempts):
-                try:
-                    record = simulate_one_dialogue(
-                        api_base_url=args.api_base_url,
-                        api_key=args.api_key,
-                        patient_model=args.model,
-                        doctor_model=doctor_model,
-                        persona_name=persona_name,
-                        case=case,
-                        rounds=args.rounds,
-                        patient_temperature=args.temperature,
-                        doctor_temperature=args.doctor_temperature,
-                        timeout_seconds=args.timeout_seconds,
-                        max_retries=args.max_retries,
-                        retry_backoff_seconds=args.retry_backoff_seconds,
-                        sleep_ms=args.sleep_ms,
-                    )
-                    records.append(record)
-                    print(f"[ok] persona={persona_name} case={case.case_id} turns={record['turn_count']}")
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt_idx < dialogue_attempts - 1:
-                        print(
-                            f"[retry-dialogue] persona={persona_name} case={case.case_id} "
-                            f"attempt={attempt_idx + 1}/{dialogue_attempts} reason={exc}"
-                        )
-                        time.sleep(min(8.0, args.retry_backoff_seconds * (2 ** attempt_idx)))
+    tasks = [(persona_name, case) for persona_name in selected_personas for case in cases]
+    total_dialogues = len(tasks)
+    if total_dialogues == 0:
+        raise SystemExit("No dialogue tasks generated. Check --personas and seed data.")
 
-            if last_exc is not None:
-                print(f"[error] persona={persona_name} case={case.case_id} reason={last_exc}")
-                failures.append({"persona": persona_name, "case_id": case.case_id, "error": str(last_exc)})
+    max_workers = min(args.max_workers, total_dialogues)
+    print(f"Running {total_dialogues} dialogues with max_workers={max_workers}...")
+
+    fail_fast_error: str | None = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_task = {
+            executor.submit(
+                _run_dialogue_with_retries,
+                args.api_base_url,
+                args.api_key,
+                args.model,
+                doctor_model,
+                persona_name,
+                case,
+                args.rounds,
+                args.temperature,
+                args.doctor_temperature,
+                args.timeout_seconds,
+                args.max_retries,
+                args.retry_backoff_seconds,
+                args.sleep_ms,
+                args.dialogue_max_retries,
+            ): (persona_name, case)
+            for persona_name, case in tasks
+        }
+
+        for future in concurrent.futures.as_completed(future_to_task):
+            persona_name, case = future_to_task[future]
+            result = future.result()
+
+            if result.get("ok"):
+                record = result.get("record")
+                if isinstance(record, dict):
+                    records.append(record)
+                    print(f"[ok] persona={persona_name} case={case.case_id} turns={record.get('turn_count', 0)}")
+                else:
+                    # Defensive fallback if worker returns malformed success payload.
+                    message = "Worker returned invalid success payload"
+                    print(f"[error] persona={persona_name} case={case.case_id} reason={message}")
+                    failures.append({"persona": persona_name, "case_id": case.case_id, "error": message})
+            else:
+                failure = result.get("failure")
+                if not isinstance(failure, dict):
+                    failure = {
+                        "persona": persona_name,
+                        "case_id": case.case_id,
+                        "error": "Unknown failure payload",
+                    }
+                print(
+                    f"[error] persona={failure.get('persona', persona_name)} "
+                    f"case={failure.get('case_id', case.case_id)} reason={failure.get('error', 'unknown') }"
+                )
+                failures.append(failure)
+
                 if not args.continue_on_error:
-                    raise RuntimeError(
-                        f"{last_exc}\nTip: transient network errors are common. "
-                        "Rerun without --fail-fast (default) to continue remaining cases."
-                    ) from last_exc
+                    fail_fast_error = str(failure.get("error", "unknown error"))
+                    for pending_future in future_to_task:
+                        pending_future.cancel()
+                    break
+
+    if fail_fast_error is not None:
+        raise RuntimeError(
+            f"{fail_fast_error}\nTip: transient network errors are common. "
+            "Rerun without --fail-fast (default) to continue remaining cases."
+        )
 
     save_aggregate_outputs(out_dir=out_dir, records=records, failures=failures)
     save_persona_split_outputs(out_dir=out_dir, records=records, failures=failures)

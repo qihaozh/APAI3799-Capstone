@@ -73,6 +73,7 @@ PATIENT_SIM_API_URL=https://generativelanguage.googleapis.com/v1beta
 PATIENT_SIM_MODEL=gemini-3-flash-preview
 # Optional
 # PATIENT_SIM_DOCTOR_MODEL=gemini-3-flash-preview
+# PATIENT_SIM_MAX_WORKERS=4
 ```
 
 ## Step 1: Build Seed Data
@@ -109,6 +110,7 @@ python persona_simulation.py \
   --seed-json outputs/diagnosis_suggestion/merged_dialogues.json \
   --sample-count 10 \
   --personas articulate_structured,anxious_worried \
+  --max-workers 6 \
   --output-dir outputs/simulated_dialogues \
   --rounds 10 \
   --timeout-seconds 90 \
@@ -122,9 +124,15 @@ Common options:
 - `--sample-count`: number of seed dialogues (`5`, `10`, `all`).
 - `--sample-id`: filter by merged `id` range(s), e.g. `1-100`, `200-400`, `1-100,200-400`.
 - `--personas`: comma-separated persona names.
+- `--max-workers`: number of dialogues generated concurrently (set `1` for sequential mode).
 - `--rounds`: dialogue turns.
 - `--fail-fast`: stop immediately on first failed dialogue.
 - `--continue-on-error`: continue and log failures (default behavior).
+
+Concurrency note:
+
+- Start with `--max-workers 4` to `6`, then increase gradually if API quota allows.
+- If you see frequent `429` or timeout errors, reduce `--max-workers` first.
 
 Selection behavior:
 
@@ -169,5 +177,6 @@ python persona_simulation.py \
   --sample-id 1-100 \
   --sample-count 5 \
   --personas articulate_structured \
+  --max-workers 4 \
   --output-dir outputs/simulated_dialogues_run_5
 ```
