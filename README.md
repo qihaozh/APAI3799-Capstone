@@ -179,11 +179,11 @@ python filter_dialogues_with_diagnosis_suggestion.py \
   --format json \
   --output-file outputs/diagnosis_suggestion/merged_dialogues.json
 
-python persona_simulation.py \
-  --seed-json outputs/diagnosis_suggestion/merged_dialogues.json \
-  --sample-id 1-100 \
-  --sample-count 5 \
-  --personas articulate_structured \
-  --max-workers 4 \
+python persona_simulation.py 
+  --seed-json outputs/diagnosis_suggestion/merged_dialogues.json 
+  --sample-id 1-100 
+  --sample-count 5 
+  --personas articulate_structured 
+  --max-workers 4 
   --output-dir outputs/simulated_dialogues_run_5
 ```

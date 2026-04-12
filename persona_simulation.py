@@ -226,6 +226,8 @@ def load_seed_cases_from_merged_json(
 
 def _build_gemini_url(api_base_url: str, model: str, api_key: str) -> str:
     endpoint = api_base_url.strip().rstrip("/")
+    if "a.loping151.net" in endpoint:
+        return f"{endpoint}/chat/completions"
     if endpoint.endswith("/v1beta") or endpoint.endswith("/v1"):
         return f"{endpoint}/models/{model}:generateContent?key={api_key}"
     if "generativelanguage.googleapis.com" in endpoint:
@@ -233,7 +235,21 @@ def _build_gemini_url(api_base_url: str, model: str, api_key: str) -> str:
     return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
 
 
-def _map_messages_to_gemini(messages: List[Dict[str, str]]) -> Dict[str, object]:
+def _map_messages_to_gemini(messages: List[Dict[str, str]], is_openai: bool = False, model: str = "") -> Dict[str, object]:
+    if is_openai:
+        # Map to OpenAI format
+        mapped_messages = []
+        for m in messages:
+            role = m.get("role", "")
+            content = m.get("content", "")
+            if not content:
+                continue
+            # Some models don't like system messages, but typically OpenAI does
+            mapped_role = "assistant" if role == "model" else role
+            mapped_messages.append({"role": mapped_role, "content": content})
+        return {"model": model, "messages": mapped_messages}
+
+    # Default Gemini Format
     system_chunks = [m.get("content", "") for m in messages if m.get("role") == "system" and m.get("content")]
     system_instruction = "\n\n".join(system_chunks).strip()
 
@@ -269,7 +285,9 @@ def call_gemini_api(
 ) -> str:
     url = _build_gemini_url(api_base_url=api_base_url, model=model, api_key=api_key)
     safe_url = url.split("?key=", 1)[0]
-    payload = _map_messages_to_gemini(messages)
+    
+    is_openai_compat = "a.loping151.net" in api_base_url
+    payload = _map_messages_to_gemini(messages, is_openai=is_openai_compat, model=model)
     data = json.dumps(payload).encode("utf-8")
     ssl_context = _build_ssl_context()
 
@@ -279,23 +297,32 @@ def call_gemini_api(
     for attempt in range(attempts):
         req = request.Request(url=url, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
+        if is_openai_compat:
+            req.add_header("Authorization", f"Bearer {api_key}")
         req.add_header("Connection", "close")
 
         try:
             with request.urlopen(req, timeout=timeout_seconds, context=ssl_context) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 if "error" in body:
-                    msg = str(body.get("error", {}).get("message", ""))
-                    raise RuntimeError(f"Gemini response error: {msg}")
+                    msg = str(body.get("error", {}).get("message", body.get("error")))
+                    raise RuntimeError(f"API response error: {msg}")
+                
+                if is_openai_compat:
+                    choices = body.get("choices", [])
+                    if not choices:
+                        raise RuntimeError(f"API response missing choices: {body}")
+                    text = choices[0].get("message", {}).get("content", "").strip()
+                else:
+                    candidates = body.get("candidates", [])
+                    if not candidates:
+                        raise RuntimeError(f"API response missing candidates: {body}")
 
-                candidates = body.get("candidates", [])
-                if not candidates:
-                    raise RuntimeError(f"Gemini response missing candidates: {body}")
-
-                parts = candidates[0].get("content", {}).get("parts", [])
-                text = "".join([p.get("text", "") for p in parts if isinstance(p, dict)]).strip()
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    text = "".join([p.get("text", "") for p in parts if isinstance(p, dict)]).strip()
+                
                 if not text:
-                    raise RuntimeError(f"Gemini response has empty text: {body}")
+                    raise RuntimeError(f"API response has empty text: {body}")
                 return text
         except error.HTTPError as exc:
             message = exc.read().decode("utf-8", errors="ignore")
